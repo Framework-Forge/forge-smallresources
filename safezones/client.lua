@@ -5,7 +5,7 @@ local timeout = tonumber(config.callbackTimeout) or 10000
 local zones, runtimeZones, targetZones, activeZones, stressDue = {}, {}, {}, {}, {}
 local weaponSwitchBlocked = false
 local managerParentMenu, managerParentResource
-local debugAllowed, debugInitialized = false, false
+local debugAllowed, zonesSynced = false, false
 local debugMode = config.debugMode == 'all' and 'all' or config.debugMode == 'individual' and 'individual' or 'off'
 local individualDebug = {}
 local debugProviders = {}
@@ -141,37 +141,34 @@ local function rebuildZones(payload)
     end
 end
 
-local function loadZones()
-    local ok, payload, allowed = pcall(function()
-        return pr_lib.callback.await('forge-smallresources:safezones:getZones', timeout)
-    end)
-    if ok and type(payload) == 'table' then
-        debugAllowed = allowed == true
-        syncDebugProviders()
-        rebuildZones(payload)
-        if not debugInitialized then
-            debugInitialized = true
-            if debugMode == 'individual' then
-                for id, zone in pairs(zones) do
-                    if isManagedZone(zone) and zone.debug == true then individualDebug[tostring(id)] = true end
-                end
-            end
-        end
-        return true
-    end
-    return false
-end
-
 RegisterNetEvent('forge-smallresources:safezones:sync', function(payload)
+    if source ~= 65535 or type(payload) ~= 'table' then return end
     rebuildZones(payload)
+    if not zonesSynced and debugMode == 'individual' then
+        for id, zone in pairs(zones) do
+            if isManagedZone(zone) and zone.debug == true then individualDebug[tostring(id)] = true end
+        end
+    end
+    zonesSynced = true
 end)
 
 CreateThread(function()
-    for _ = 1, 10 do
-        if loadZones() then return end
-        Wait(1000)
+    for _ = 1, 6 do
+        if zonesSynced then break end
+        TriggerServerEvent('forge-smallresources:safezones:requestSync')
+        Wait(2000)
     end
-    ForgeSmall.notify(locale('safezones.sync_failed'), 'error')
+    if not zonesSynced then
+        print('[forge-smallresources] A sincronização das zonas não recebeu um snapshot do servidor.')
+        return ForgeSmall.notify(locale('safezones.sync_failed'), 'error')
+    end
+    if debugMode ~= 'off' then
+        local ok, allowed = pcall(pr_lib.callback.await, 'forge-smallresources:safezones:adminGetZones', timeout)
+        if ok and allowed == true then
+            debugAllowed = true
+            syncDebugProviders()
+        end
+    end
 end)
 
 local function restrictions()
@@ -352,8 +349,13 @@ end
 
 local openManager
 local showDebugMenu
+local function notifyAdmin(ui, message, kind)
+    if ui == pr_lib or not ui.notify(message, kind == 'inform' and 'info' or kind) then
+        ForgeSmall.notify(message, kind)
+    end
+end
 
-local function authorizeDebug()
+local function authorizeDebug(ui)
     local ok, allowed = pcall(function()
         return pr_lib.callback.await('forge-smallresources:safezones:adminGetZones', timeout)
     end)
@@ -361,12 +363,12 @@ local function authorizeDebug()
     if not debugAllowed then
         debugMode, individualDebug = 'off', {}
         syncDebugProviders()
-        ForgeSmall.notify(locale('safezones.no_permission'), 'error')
+        notifyAdmin(ui, locale('safezones.no_permission'), 'error')
     end
     return debugAllowed
 end
 
-showDebugMenu = function()
+showDebugMenu = function(ui)
     syncDebugProviders()
     local options = {
         {
@@ -375,10 +377,10 @@ showDebugMenu = function()
             icon = 'globe',
             checked = debugMode == 'all',
             onSelect = function()
-                if not authorizeDebug() then return end
+                if not authorizeDebug(ui) then return end
                 if debugMode == 'all' then debugMode, individualDebug = 'off', {}
                 else debugMode = 'all' end
-                showDebugMenu()
+                showDebugMenu(ui)
             end,
         },
         {
@@ -386,9 +388,9 @@ showDebugMenu = function()
             description = locale('safezones.debug_hide_description'),
             icon = 'eye-slash',
             onSelect = function()
-                if not authorizeDebug() then return end
+                if not authorizeDebug(ui) then return end
                 debugMode, individualDebug = 'off', {}
-                showDebugMenu()
+                showDebugMenu(ui)
             end,
         },
     }
@@ -402,27 +404,27 @@ showDebugMenu = function()
                 iconColor = zone.type == 'redzone' and '#ef4444' or '#22c55e',
                 checked = debugMode == 'individual' and individualDebug[id] == true,
                 onSelect = function()
-                    if not authorizeDebug() then return end
+                    if not authorizeDebug(ui) then return end
                     if not zones[id] or not isManagedZone(zones[id]) then return end
                     if debugMode ~= 'individual' then individualDebug = {} end
                     debugMode = 'individual'
                     individualDebug[id] = not individualDebug[id] or nil
-                    showDebugMenu()
+                    showDebugMenu(ui)
                 end,
             }
         end
     end
-    pr_lib.registerContext({
+    ui.registerContext({
         id = 'forge-smallresources:safezones:debug',
         menu = 'forge-smallresources:safezones:manager',
         title = locale('safezones.debug_menu'),
         options = options,
     })
-    pr_lib.showContext('forge-smallresources:safezones:debug')
+    ui.showContext('forge-smallresources:safezones:debug')
 end
 
-local function selectZoneSetup()
-    local result = pr_lib.inputDialog(locale('safezones.create_title'), {
+local function selectZoneSetup(ui)
+    local result = ui.inputDialog(locale('safezones.create_title'), {
         {
             type = 'select',
             label = locale('safezones.field_shape'),
@@ -448,7 +450,7 @@ local function selectZoneSetup()
     return result[1], result[2]
 end
 
-local function saveZoneDialog(existing, requestedShape, requestedType, geometry)
+local function saveZoneDialog(ui, existing, requestedShape, requestedType, geometry)
     local defaults = config.defaults or {}
     local editing = type(existing) == 'table'
     local shape = editing and existing.shape or requestedShape
@@ -538,8 +540,8 @@ local function saveZoneDialog(existing, requestedShape, requestedType, geometry)
 
     local title = editing and locale('safezones.edit_title', zone.name)
         or locale('safezones.create_shape_title', shape == 'poly' and locale('safezones.shape_poly') or locale('safezones.shape_sphere'))
-    local result = pr_lib.inputDialog(title, rows, { size = 'lg' })
-    if not result then return openManager() end
+    local result = ui.inputDialog(title, rows, { size = 'lg' })
+    if not result then return openManager(ui) end
 
     local payload = {
         id = editing and zone.id or nil,
@@ -562,8 +564,8 @@ local function saveZoneDialog(existing, requestedShape, requestedType, geometry)
     if shape == 'poly' then
         payload.points = decodePoints(result[13])
         if not payload.points then
-            ForgeSmall.notify(locale('safezones.invalid_points'), 'error')
-            return saveZoneDialog(existing, shape)
+            notifyAdmin(ui, locale('safezones.invalid_points'), 'error')
+            return saveZoneDialog(ui, existing, shape, requestedType, geometry)
         end
         payload.thickness = tonumber(result[14])
         if editing and result[15] == true then payload.points = movePointsToPlayer(payload.points) end
@@ -577,24 +579,24 @@ local function saveZoneDialog(existing, requestedShape, requestedType, geometry)
         return pr_lib.callback.await('forge-smallresources:safezones:saveZone', timeout, payload)
     end)
     if not ok or saved ~= true then
-        ForgeSmall.notify(failureMessage(response), 'error')
-        return openManager()
+        notifyAdmin(ui, failureMessage(response), 'error')
+        return openManager(ui)
     end
 
-    ForgeSmall.notify(locale(editing and 'safezones.updated' or 'safezones.created', response.name), 'success')
+    notifyAdmin(ui, locale(editing and 'safezones.updated' or 'safezones.created', response.name), 'success')
     if isManagedZone(response) and (not editing or response.debug ~= zone.debug) then
         individualDebug[tostring(response.id)] = response.debug == true or nil
         if response.debug == true and debugMode == 'off' then debugMode = 'individual' end
     end
     Wait(100)
-    openManager()
+    openManager(ui)
 end
 
-local function openZoneCreator(shape, zoneType, existing)
+local function openZoneCreator(ui, shape, zoneType, existing)
     local devtools = pr_lib.devtools or pr_lib.devTools
     if type(devtools) ~= 'table' then
-        ForgeSmall.notify(locale('safezones.creator_unavailable'), 'error')
-        return openManager()
+        notifyAdmin(ui, locale('safezones.creator_unavailable'), 'error')
+        return openManager(ui)
     end
 
     local options = {
@@ -603,62 +605,65 @@ local function openZoneCreator(shape, zoneType, existing)
         wallHeight = existing and tonumber(existing.thickness) or tonumber(config.defaults and config.defaults.thickness) or 4.0,
     }
 
-    local function cancelled()
-        ForgeSmall.notify(locale('safezones.creator_cancelled'), 'inform')
-        openManager()
+    local poly = shape == 'poly'
+    local creator
+    if poly then
+        creator = devtools.createPolyzone or devtools.drawPolyzone3D or devtools.DrawPolyzone3D
+    else
+        creator = devtools.createSphereZone or devtools.drawSphereZone3D or devtools.DrawSphereZone3D
+    end
+    if type(creator) ~= 'function' then
+        notifyAdmin(ui, locale('safezones.creator_unavailable'), 'error')
+        return openManager(ui)
     end
 
-    if shape == 'poly' then
-        local creator = devtools.createPolyzone or devtools.drawPolyzone3D or devtools.DrawPolyzone3D
-        if type(creator) ~= 'function' then
-            ForgeSmall.notify(locale('safezones.creator_unavailable'), 'error')
-            return openManager()
-        end
-
-        local started = creator(options, function(points, bounds)
-            if type(points) ~= 'table' or #points < 3 then return cancelled() end
-            saveZoneDialog(existing, 'poly', zoneType, {
-                points = points,
+    local function complete(result, bounds)
+        if type(result) == 'table' and poly and #result >= 3 then
+            return saveZoneDialog(ui, existing, shape, zoneType, {
+                points = result,
                 thickness = bounds and bounds.thickness or options.wallHeight,
             })
-        end)
-        if started == false then cancelled() end
+        elseif type(result) == 'table' and not poly and type(result.coords) == 'table' then
+            return saveZoneDialog(ui, existing, shape, zoneType, result)
+        end
+        notifyAdmin(ui, locale('safezones.creator_cancelled'), 'inform')
+        openManager(ui)
+    end
+
+    if ui == pr_lib then
+        if creator(options, complete) == false then complete() end
         return
     end
-
-    local creator = devtools.createSphereZone or devtools.drawSphereZone3D or devtools.DrawSphereZone3D
-    if type(creator) ~= 'function' then
-        ForgeSmall.notify(locale('safezones.creator_unavailable'), 'error')
-        return openManager()
-    end
-
-    local started = creator(options, function(result)
-        if type(result) ~= 'table' or type(result.coords) ~= 'table' then return cancelled() end
-        saveZoneDialog(existing, 'sphere', zoneType, result)
+    local session = ui.session()
+    local result, bounds = ui.world(function()
+        local completion = promise.new()
+        if creator(options, function(...) completion:resolve(table.pack(...)) end) == false then return end
+        local values = Citizen.Await(completion)
+        return table.unpack(values, 1, values.n)
     end)
-    if started == false then cancelled() end
+    if ui.session() == session then complete(result, bounds) end
 end
 
-local function deleteZone(zone)
-    local confirmed = pr_lib.alertDialog({
+local function deleteZone(ui, zone)
+    local confirmed = ui.alertDialog({
         header = locale('safezones.delete_title'),
         content = locale('safezones.delete_confirm', zone.name),
         centered = true,
         cancel = true,
     }) == 'confirm'
-    if not confirmed then return openManager() end
+    if not confirmed then return openManager(ui) end
 
     local ok, deleted, reason = pcall(function()
         return pr_lib.callback.await('forge-smallresources:safezones:deleteZone', timeout, zone.id)
     end)
     if not ok or deleted ~= true then
-        ForgeSmall.notify(failureMessage(reason), 'error')
-        return openManager()
+        notifyAdmin(ui, failureMessage(reason), 'error')
+        return openManager(ui)
     end
 
-    ForgeSmall.notify(locale('safezones.deleted', zone.name), 'success')
+    notifyAdmin(ui, locale('safezones.deleted', zone.name), 'success')
     Wait(100)
-    openManager()
+    openManager(ui)
 end
 
 local function zoneMetric(zone)
@@ -668,10 +673,10 @@ local function zoneMetric(zone)
     return locale('safezones.radius_summary', tonumber(zone.radius) or 0)
 end
 
-local function openZoneMenu(zone)
+local function openZoneMenu(ui, zone)
     local kind = zone.type == 'redzone' and locale('safezones.type_redzone') or locale('safezones.type_safezone')
     local shape = zone.shape == 'poly' and locale('safezones.shape_poly') or locale('safezones.shape_sphere')
-    pr_lib.registerContext({
+    ui.registerContext({
         id = 'forge-smallresources:safezones:zone:' .. zone.id,
         menu = 'forge-smallresources:safezones:manager',
         title = zone.name,
@@ -687,35 +692,36 @@ local function openZoneMenu(zone)
                 title = locale('safezones.edit_action'),
                 description = locale('safezones.edit_description'),
                 icon = 'pen-to-square',
-                onSelect = function() saveZoneDialog(zone, zone.shape, zone.type) end,
+                onSelect = function() saveZoneDialog(ui, zone, zone.shape, zone.type) end,
             },
             {
                 title = locale('safezones.creator_action'),
                 description = locale('safezones.creator_description'),
                 icon = 'draw-polygon',
                 iconColor = '#22c55e',
-                onSelect = function() openZoneCreator(zone.shape, zone.type, zone) end,
+                onSelect = function() if authorizeDebug(ui) then openZoneCreator(ui, zone.shape, zone.type, zone) end end,
             },
             {
                 title = locale('safezones.delete_action'),
                 description = locale('safezones.delete_description'),
                 icon = 'trash',
                 iconColor = '#ef4444',
-                onSelect = function() deleteZone(zone) end,
+                onSelect = function() deleteZone(ui, zone) end,
             },
         },
     })
-    pr_lib.showContext('forge-smallresources:safezones:zone:' .. zone.id)
+    ui.showContext('forge-smallresources:safezones:zone:' .. zone.id)
 end
 
-openManager = function()
+openManager = function(ui)
+    if ui ~= pr_lib and not ui.session() then return end
     local ok, allowed, payload = pcall(function()
         return pr_lib.callback.await('forge-smallresources:safezones:adminGetZones', timeout)
     end)
     if not ok or allowed ~= true then
         debugAllowed, debugMode, individualDebug = false, 'off', {}
         syncDebugProviders()
-        return ForgeSmall.notify(failureMessage(payload), 'error')
+        return notifyAdmin(ui, failureMessage(payload), 'error')
     end
     debugAllowed = true
     syncDebugProviders()
@@ -725,7 +731,7 @@ openManager = function()
             title = locale('safezones.debug_menu'),
             description = locale('safezones.debug_menu_description'),
             icon = 'bug',
-            onSelect = function() if authorizeDebug() then showDebugMenu() end end,
+            onSelect = function() if authorizeDebug(ui) then showDebugMenu(ui) end end,
         },
         {
             title = locale('safezones.create_action'),
@@ -733,9 +739,10 @@ openManager = function()
             icon = 'circle-plus',
             iconColor = '#22c55e',
             onSelect = function()
-                local shape, zoneType = selectZoneSetup()
-                if not shape then return openManager() end
-                openZoneCreator(shape, zoneType)
+                if not authorizeDebug(ui) then return end
+                local shape, zoneType = selectZoneSetup(ui)
+                if not shape then return openManager(ui) end
+                openZoneCreator(ui, shape, zoneType)
             end,
         },
     }
@@ -750,20 +757,22 @@ openManager = function()
             icon = zoneData.type == 'redzone' and 'biohazard' or 'shield-halved',
             iconColor = zoneData.active ~= false and (zoneData.type == 'redzone' and '#ef4444' or '#22c55e') or '#6b7280',
             arrow = true,
-            onSelect = function() openZoneMenu(zoneData) end,
+            onSelect = function() openZoneMenu(ui, zoneData) end,
         }
     end
 
-    pr_lib.registerContext({
+    ui.registerContext({
         id = 'forge-smallresources:safezones:manager',
         title = locale('safezones.manager_title'),
-        menu = managerParentMenu,
-        menuResource = managerParentResource,
+        menu = ui ~= pr_lib and 'forge-smallresources' or managerParentMenu,
+        menuResource = ui == pr_lib and managerParentResource or nil,
         searchPlaceholder = locale('safezones.search_placeholder'),
         options = options,
     })
-    pr_lib.showContext('forge-smallresources:safezones:manager')
+    ui.showContext('forge-smallresources:safezones:manager')
 end
+
+ForgeSmall.openBossZones = openManager
 
 local function openAdminMenu(parentMenu, parentResource)
     managerParentMenu = type(parentMenu) == 'string' and parentMenu ~= '' and parentMenu or nil
@@ -774,7 +783,7 @@ local function openAdminMenu(parentMenu, parentResource)
         or nil
 
     if managerParentResource == GetCurrentResourceName() then managerParentResource = nil end
-    return openManager()
+    return openManager(pr_lib)
 end
 
 RegisterNetEvent('forge-smallresources:safezones:openManager', function(parentMenu, parentResource)
@@ -811,7 +820,7 @@ end
 local function setZoneDebugSelection(id, enabled)
     local provider = debugProviders[GetInvokingResource()]
     if not provider or type(id) ~= 'string' or id == '' or #id > 192 then return false end
-    if not authorizeDebug() then return false end
+    if not authorizeDebug(pr_lib) then return false end
     if debugMode ~= 'individual' then
         individualDebug = {}
         for _, current in pairs(debugProviders) do current.selected = {} end

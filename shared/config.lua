@@ -28,6 +28,7 @@ ForgeSmallConfig = {
         weaponRecoil = false,
         worldCleanup = true,
     },
+    staticEmittersAce = 'admin',
     tireSlash = {
         allowedWeapons = {
             'WEAPON_KNIFE', 'WEAPON_BOTTLE', 'WEAPON_DAGGER',

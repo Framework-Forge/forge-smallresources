@@ -1,9 +1,12 @@
 if not ForgeSmall.isEnabled('safezones') then return end
 
 local config = ForgeSmall.SafezoneConfig or {}
+local command = config.command or 'forgezones'
+local permission = config.permission or 'group.admin'
 local resourceName = GetCurrentResourceName()
 local zones = {}
 local stressCooldowns = {}
+local lastSyncRequest = {}
 
 local function clamp(value, minimum, maximum)
     value = tonumber(value) or minimum
@@ -40,17 +43,18 @@ local function canManage(source)
     source = tonumber(source) or 0
     if source == 0 then return true end
 
-    local permission = config.permission or 'group.admin'
-    local allowed = false
+    if IsPlayerAceAllowed(source, permission) or IsPlayerAceAllowed(source, 'command.' .. command) then return true end
+    if pr_lib.ace.isPlayerAceAllowed(source, permission)
+        or pr_lib.ace.isPlayerAceAllowed(source, 'command.' .. command) then return true end
+
     if pr_lib.framework and pr_lib.framework.HasPermission then
         local ok, result = pcall(pr_lib.framework.HasPermission, source, permission)
-        allowed = ok and result == true
+        return ok and result == true
     end
-
-    return allowed
-        or IsPlayerAceAllowed(source, permission)
-        or IsPlayerAceAllowed(source, 'command.' .. (config.command or 'forgezones'))
+    return false
 end
+
+ForgeSmall.canManageZones = canManage
 
 local function normalizeCoords(coords)
     if coords == nil then return end
@@ -279,8 +283,17 @@ local function deleteZone(id)
     return true
 end
 
-pr_lib.callback.register('forge-smallresources:safezones:getZones', function(source)
-    return copyZones(), canManage(source)
+pr_lib.callback.register('forge-smallresources:safezones:getZones', function()
+    return copyZones()
+end)
+
+RegisterNetEvent('forge-smallresources:safezones:requestSync', function()
+    local player = tonumber(source)
+    if not player or player < 1 then return end
+    local now = GetGameTimer()
+    if lastSyncRequest[player] and now - lastSyncRequest[player] < 1500 then return end
+    lastSyncRequest[player] = now
+    syncZones(player)
 end)
 
 pr_lib.callback.register('forge-smallresources:safezones:adminGetZones', function(source)
@@ -336,16 +349,20 @@ pr_lib.callback.register('forge-smallresources:safezones:applyStress', function(
     return true, newValue, zone.stressAmount
 end)
 
-pr_lib.addCommand(config.command or 'forgezones', {
+pr_lib.addCommand(command, {
     help = locale('safezones.command_help'),
-    restricted = config.permission or 'group.admin',
+    restricted = permission,
+    ace = permission,
+    canAccess = canManage,
+    suggestionAccess = canManage,
 }, function(source)
-    if source == 0 then return end
+    if source == 0 or not canManage(source) then return end
     TriggerClientEvent('forge-smallresources:safezones:openManager', source)
 end)
 
 AddEventHandler('playerDropped', function()
     stressCooldowns[source] = nil
+    lastSyncRequest[tonumber(source) or 0] = nil
 end)
 
 local function addExportZone(shape, data)
